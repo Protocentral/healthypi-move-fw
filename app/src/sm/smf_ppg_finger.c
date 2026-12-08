@@ -88,6 +88,8 @@ enum ppg_fi_op_modes
     PPG_FI_OP_MODE_BPT_EST,
     PPG_FI_OP_MODE_BPT_CAL,
     PPG_FI_OP_MODE_SPO2_EST,
+    /* BPT estimator used only to expose live signal during cal setup. */
+    PPG_FI_OP_MODE_BPT_CAL_PREVIEW,
 };
 
 enum ppg_fi_sm_state
@@ -126,6 +128,7 @@ uint8_t bpt_cal_vector_buf[CAL_VECTOR_SIZE] = {0};
 // Forward declarations
 
 static void hw_bpt_start_cal(int cal_index, int cal_sys, int cal_dia);
+static int hw_bpt_start_est(void);
 static void hpi_bpt_fetch_cal_vector(uint8_t *bpt_cal_vector_buf, uint8_t l_cal_index);
 static void hpi_bpt_stop(void);
 
@@ -311,30 +314,24 @@ static void sensor_ppg_finger_decode(uint8_t *buf, uint32_t buf_len, uint8_t m_p
    
     bool current_contact = (finger_status == 4 || finger_status == 1 || finger_status == 2);
 
-   if (current_contact) {
-    contact_debounce_ts= 0;
-    
-    // Only set to true if it was false before
-    if (!atomic_get(&finger_contact_ok)) {
-        atomic_set(&finger_contact_ok, 1);
-        LOG_INF("Finger Contact status: %d", finger_status);
-        
-        // Signal that contact was just detected
-        if (!prev_finger_contact_ok) {
-            k_sem_give(&sem_finger_contact_on);
-            wait_start_ts = 0;  // Reset wait timer
+    if (m_ppg_op_mode != PPG_FI_OP_MODE_BPT_CAL_PREVIEW && current_contact) {
+        contact_debounce_ts = 0;
+
+        if (!atomic_get(&finger_contact_ok)) {
+            atomic_set(&finger_contact_ok, 1);
+            LOG_INF("Finger Contact status: %d", finger_status);
+
+            if (!prev_finger_contact_ok) {
+                k_sem_give(&sem_finger_contact_on);
+                wait_start_ts = 0;
+            }
         }
-     }
-    } else {
-        if(contact_debounce_ts == 0)
+    } else if (m_ppg_op_mode != PPG_FI_OP_MODE_BPT_CAL_PREVIEW) {
+        if (contact_debounce_ts == 0)
             contact_debounce_ts = k_uptime_get();
-        else if (k_uptime_get() - contact_debounce_ts >= 1000) {  // Require 1000ms(1 sec) of bad readings
-            // Only set to false if it was true before
+        else if (k_uptime_get() - contact_debounce_ts >= 1000) {
             if (atomic_get(&finger_contact_ok)) {
                 atomic_set(&finger_contact_ok, 0);
-                //LOG_INF("Finger contact lost (confirmed after %d ms)", k_uptime_get() - contact_debounce_ts);
-                
-                // Signal that contact was just lost
                 if (prev_finger_contact_ok) {
                     k_sem_give(&sem_finger_contact_off);
                 }
@@ -342,8 +339,9 @@ static void sensor_ppg_finger_decode(uint8_t *buf, uint32_t buf_len, uint8_t m_p
         }
     }
 
-    // Update previous state
-    prev_finger_contact_ok = atomic_get(&finger_contact_ok);
+    if (m_ppg_op_mode != PPG_FI_OP_MODE_BPT_CAL_PREVIEW) {
+        prev_finger_contact_ok = atomic_get(&finger_contact_ok);
+    }
 
     uint16_t _n_samples = edata->num_samples;
     // Cap to the FI PPG points per sample (driver may return up to 32)
@@ -364,7 +362,9 @@ static void sensor_ppg_finger_decode(uint8_t *buf, uint32_t buf_len, uint8_t m_p
         ppg_sensor_sample.hr = edata->hr;
         ppg_sensor_sample.spo2 = edata->spo2;
 
-        if (m_ppg_op_mode == PPG_FI_OP_MODE_BPT_EST || m_ppg_op_mode == PPG_FI_OP_MODE_BPT_CAL)
+        if (m_ppg_op_mode == PPG_FI_OP_MODE_BPT_EST ||
+            m_ppg_op_mode == PPG_FI_OP_MODE_BPT_CAL ||
+            m_ppg_op_mode == PPG_FI_OP_MODE_BPT_CAL_PREVIEW)
         {
             ppg_sensor_sample.bp_sys = edata->bpt_sys;
             ppg_sensor_sample.bp_dia = edata->bpt_dia;
@@ -409,6 +409,22 @@ static void sensor_ppg_finger_decode(uint8_t *buf, uint32_t buf_len, uint8_t m_p
         // k_sem_give(&sem_ppg_finger_sample_trigger);
 
         // LOG_DBG("Status: %d Progress: %d Sys: %d Dia: %d SpO2: %d", edata->bpt_status, edata->bpt_progress, edata->bpt_sys, edata->bpt_dia, edata->spo2);
+
+        if (m_ppg_op_mode == PPG_FI_OP_MODE_BPT_CAL_PREVIEW) {
+            /* In estimator mode, status 2 is a successful estimate rather than
+             * a completed calibration point, and 6 is not a calibration error. */
+            switch (edata->bpt_status) {
+            case 2:
+                s_cal_st = 1;
+                break;
+            case 6:
+                s_cal_st = 0;
+                break;
+            default:
+                s_cal_st = edata->bpt_status;
+                break;
+            }
+        }
 
         if (m_ppg_op_mode == PPG_FI_OP_MODE_BPT_EST || m_ppg_op_mode == PPG_FI_OP_MODE_BPT_CAL)
         {
@@ -514,6 +530,7 @@ void work_fi_sample_handler(struct k_work *work)
     sensor_ppg_finger_decode(data_buf, sizeof(data_buf), sens_decode_ppg_fi_op_mode);
 }
 K_WORK_DEFINE(work_fi_sample, work_fi_sample_handler);
+static struct k_work_sync work_fi_sample_sync;
 
 static void ppg_fi_sampling_handler(struct k_timer *timer_id)
 {
@@ -521,6 +538,12 @@ static void ppg_fi_sampling_handler(struct k_timer *timer_id)
 }
 
 K_TIMER_DEFINE(tmr_ppg_fi_sampling, ppg_fi_sampling_handler, NULL);
+
+static void ppg_fi_stop_sampling_sync(void)
+{
+    k_timer_stop(&tmr_ppg_fi_sampling);
+    (void)k_work_cancel_sync(&work_fi_sample, &work_fi_sample_sync);
+}
 
 static void hw_bpt_encode_date_time(struct tm *curr_time, uint32_t *date, uint32_t *time)
 {
@@ -593,6 +616,16 @@ static int hw_bpt_start_est(void)
     k_sleep(K_MSEC(1000));
 
     return cal_loaded;
+}
+
+static void ppg_fi_cal_preview_start(void)
+{
+    LOG_INF("Starting BPT calibration PPG preview");
+    hpi_hw_fi_sensor_on();
+    sens_decode_ppg_fi_op_mode = PPG_FI_OP_MODE_BPT_CAL_PREVIEW;
+    (void)hw_bpt_start_est();
+    k_timer_start(&tmr_ppg_fi_sampling, K_MSEC(PPG_FI_SAMPLING_INTERVAL_MS),
+                  K_MSEC(PPG_FI_SAMPLING_INTERVAL_MS));
 }
 
 static void hw_bpt_start_cal(int cal_index, int cal_sys, int cal_dia)
@@ -780,6 +813,15 @@ static void st_ppg_fi_cal_wait_entry(void *o)
     atomic_set(&s_cal_run, 0);
     hpi_load_scr_spl(SCR_SPL_BPT_CAL_PROGRESS, SCROLL_NONE, SCR_BPT, 0, 0, 0);
 
+    /* The app waits for a live PPG status before submitting the first cuff
+     * reference point. Run the existing contact-detection estimator as a
+     * preview; it does not persist or publish a BP result. */
+    if (s_cal_points_done == 0) {
+        s_cal_st = 0;
+        s_cal_prog = 0;
+        ppg_fi_cal_preview_start();
+    }
+
     // Start the timeout timer
     // k_timer_start(&tmr_bpt_cal_timeout, K_MSEC(BPT_CAL_TIMEOUT_MS), K_NO_WAIT);
 }
@@ -791,6 +833,8 @@ static enum smf_state_result st_ppg_fi_cal_wait_run(void *o)
     if (hpi_evt_consume(&fi_evt, EVT_BPT_CAL_START))
     {
         LOG_INF("sem_bpt_cal_start received in CAL_WAIT state - starting calibration");
+        ppg_fi_stop_sampling_sync();
+        hpi_bpt_stop();
         // Turn off timeout
        // k_timer_stop(&tmr_bpt_cal_timeout);
 
@@ -801,10 +845,19 @@ static enum smf_state_result st_ppg_fi_cal_wait_run(void *o)
     if (hpi_evt_consume(&fi_evt, EVT_BPT_EXIT_CAL))
     {
         LOG_INF("sem_bpt_exit_mode_cal received - exiting BPT calibration mode");
+        ppg_fi_stop_sampling_sync();
         hpi_hw_fi_sensor_off();  // Power off sensor when exiting calibration mode
         hpi_bpt_stop(); // Ensure sensor algorithms are stopped
         /* persistence removed — health store will ingest this (H1) */
         hpi_load_scr_spl(SCR_SPL_BPT_EST_COMPLETE, SCROLL_NONE, m_cal_sys, m_cal_dia, m_cal_hr,1); // Show last calibration results when exiting cal mode
+        smf_set_state(SMF_CTX(&sf_obj), &ppg_fi_states[PPG_FI_STATE_IDLE]);
+        return SMF_EVENT_HANDLED;
+    }
+    if (hpi_evt_consume(&fi_evt, EVT_FI_BPT_CAL_CANCEL))
+    {
+        ppg_fi_stop_sampling_sync();
+        hpi_bpt_stop();
+        hpi_hw_fi_sensor_off();
         smf_set_state(SMF_CTX(&sf_obj), &ppg_fi_states[PPG_FI_STATE_IDLE]);
         return SMF_EVENT_HANDLED;
     }
@@ -1248,6 +1301,8 @@ static void st_ppg_fi_wait_for_contact_entry(void *o)
     LOG_DBG("PPG Finger SM Wait for Contact Entry");
     wait_start_ts = k_uptime_get();
     atomic_set(&finger_contact_ok, 0);
+    k_sem_reset(&sem_finger_contact_on);
+    k_sem_reset(&sem_finger_contact_off);
     contact_debounce_ts = 0;
     hpi_hw_fi_sensor_on();
     sens_decode_ppg_fi_op_mode = s->ppg_fi_op_mode;

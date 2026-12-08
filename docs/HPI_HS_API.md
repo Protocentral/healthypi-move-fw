@@ -279,18 +279,25 @@ via `BPT_CAL_STATUS` (or a notify characteristic if one is re-added).
 |---|---|---|---|
 | `BPT_CAL_ENTER` (8) | write | `{}` | `{ "rc":0 }` — enter cal mode (idempotent) |
 | `BPT_CAL_POINT` (9) | write | `{ "sys":u8, "dia":u8, "idx":u8 }` | `{ "rc":0 }` — start measuring point `idx` with reference `sys`/`dia` mmHg |
-| `BPT_CAL_STATUS` (10) | read | `{}` | `{ "st":u8, "prog":u8, "idx":u8, "run":bool }` |
+| `BPT_CAL_STATUS` (10) | read | `{}` | `{ "st":u8, "prog":u8, "idx":u8, "run":bool, "done":u8, "cal":u8 }` |
 | `BPT_CAL_END` (11) | write | `{}` | `{ "rc":0 }` — leave cal mode |
 
 - `rc`: `0` ok; **`-22` (`-EINVAL`)** bad/missing `idx`/`sys`/`dia` (`idx` must be 0–2,
   `sys`/`dia` 0–255); **`-16` (`-EBUSY`)** a point is already being measured.
-- `BPT_CAL_STATUS`: `st` = MAX32664D calibration status, `prog` = 0–100, `idx` = current
-  point, `run` = true while a point is in flight. Poll it ~5–10 Hz during a point.
+- `BPT_CAL_STATUS`: `st` = MAX32664D signal/calibration status, `prog` = 0–100,
+  `idx` = current point, `run` = true while a point is in flight, `done` = points
+  completed this session (0–3), and `cal` = stored-vector bitmask (bits 0–2).
+  After `ENTER`, the device runs a non-calibrating PPG preview and updates `st`
+  from the live signal so the app can confirm contact before submitting point 0.
+  During this preview, estimator success (`2`) is reported as good signal (`1`),
+  and estimator failure (`6`) as no signal (`0`); neither represents a calibration
+  point result until `POINT` has been submitted. Poll it ~5–10 Hz during a point.
 - **`st` codes** (unchanged; `2` and `6` are terminal): `0` no signal · `1` good ·
   **`2` point complete** · `3`/`16`/`19` weak signal · `4` motion · **`6` calibration
   failed** · `23`/`24` no finger contact.
-- Flow: `ENTER` → for each `idx` 0..2: `POINT{sys,dia,idx}` then poll `STATUS` until
-  `st==2` (advance) or `st==6` (fail) → `END`. Cal vectors stay **device-local**
+- Flow: `ENTER` (starts PPG preview) → for each `idx` 0..2, wait for a good signal
+  (`st==1`), send `POINT{sys,dia,idx}`, then poll `STATUS` until `st==2` (advance)
+  or `st==6` (fail) → `END`. Cal vectors stay **device-local**
   (`/lfs/sys/bpt_cal_N`, 512 B each) — they are not sent over the wire.
 
 ## 7. Typical client flow
